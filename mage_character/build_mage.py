@@ -142,6 +142,11 @@ make_mat("Wood", rough=0.75)
 make_mat("Metal", rough=0.45, metallic=0.9)
 make_mat("Gold", rough=0.4, metallic=0.9)
 make_mat("Crystal", rough=0.15, emission=2.5)
+m = make_mat("SkinFace", rough=0.6)
+_ca = m.node_tree.nodes.new("ShaderNodeVertexColor")
+_ca.layer_name = "Col"
+m.node_tree.links.new(_ca.outputs["Color"], m.node_tree.nodes["Principled BSDF"].inputs["Base Color"])
+MATS["Skin"].node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.6
 make_mat("CapeCloth", image=cape_texture())
 make_mat("TabardCloth", image=tabard_texture())
 
@@ -212,9 +217,10 @@ bone("Staff", STAFF_M @ V((0, 0, 0.75)), STAFF_M @ V((0, 0, 1.05)), "Chest")
 def tube(bm, pts, radii, nseg=12, ref=(1, 0, 0), caps=(True, True)):
     """Sweep an elliptical section along a polyline. radii: float or (ru, rv) per point."""
     pts = [V(p) for p in pts]
-    ref = V(ref)
+    refs = [V(r) for r in ref] if isinstance(ref, list) else [V(ref)] * len(pts)
     rings = []
     for i, c in enumerate(pts):
+        ref = refs[i]
         t = (pts[min(i + 1, len(pts) - 1)] - pts[max(i - 1, 0)]).normalized()
         u = ref - t * ref.dot(t)
         if u.length < 1e-4:
@@ -309,7 +315,7 @@ def activate(ob):
     bpy.context.view_layer.objects.active = ob
 
 
-def part(module, name, bm, mat, bones=None, rigid=None, wfn=None, power=5, subdiv=1, solid=0.0):
+def part(module, name, bm, mat, bones=None, rigid=None, wfn=None, power=5, subdiv=1, solid=0.0, vcol=None):
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
     me = bpy.data.meshes.new(name)
     bm.to_mesh(me)
@@ -344,6 +350,11 @@ def part(module, name, bm, mat, bones=None, rigid=None, wfn=None, power=5, subdi
         me.uv_layers[0].name = "UVMap"
     for p in me.polygons:
         p.use_smooth = True
+    if module == "Body":
+        ca = me.color_attributes.new("Col", "BYTE_COLOR", "CORNER")
+        cols = {v.index: (*(vcol(tuple(v.co)) if vcol else (1, 1, 1)), 1.0) for v in me.vertices}
+        for lp in me.loops:
+            ca.data[lp.index].color_srgb = cols[lp.vertex_index]
     groups = {}
     for v in me.vertices:
         if rigid:
@@ -369,17 +380,117 @@ def bvh_of(ob):
 # --------------------------------------------------------------------------
 # HEAD
 # --------------------------------------------------------------------------
-CHIN = 1.53
-EYE_Z = 1.638
+HEAD = {"eye": (0.033, -0.0605, 1.640), "eye_r": 0.0152}
 
 
 def build_head():
-    prof = [(0.000, .020, .022, -.050), (0.018, .046, .050, -.036), (0.045, .066, .074, -.018),
-            (0.085, .077, .090, -.006), (0.125, .081, .097, 0.0), (0.165, .080, .097, .002),
-            (0.198, .068, .084, .004), (0.220, .042, .052, .005)]
+    # ---- sculpt: the head is a signed-distance volume built from smooth-blended forms ----
+    def ell(P, c, r):
+        q = P - np.array(c)
+        r = np.array(r)
+        k0 = np.linalg.norm(q / r, axis=1)
+        k1 = np.linalg.norm(q / (r * r), axis=1) + 1e-9
+        return k0 * (k0 - 1) / k1
+
+    def sph(P, c, r):
+        return np.linalg.norm(P - np.array(c), axis=1) - r
+
+    def cap(P, a, b, ra, rb):
+        a, b = np.array(a), np.array(b)
+        ab = b - a
+        t = np.clip(((P - a) @ ab) / (ab @ ab), 0, 1)
+        return np.linalg.norm(P - (a + t[:, None] * ab), axis=1) - (ra + (rb - ra) * t)
+
+    def smin(a, b, k):
+        h = np.clip(.5 + .5 * (b - a) / k, 0, 1)
+        return b * (1 - h) + a * h - k * h * (1 - h)
+
+    def carve(a, b, k):
+        return -smin(-a, b, k)
+
+    EX, EY, EZ = HEAD["eye"]
+
+    def lips(P):
+        return np.minimum(ell(P, (0, -.0835, 1.5850), (.0235, .0095, .0060)),
+                          ell(P, (0, -.0815, 1.5745), (.0200, .0100, .0068)))
+
+    def eye_open(P, s):
+        return ell(P, (s * EX, EY - .014, EZ - .0006), (.0178, .013, .0074))
+
+    def sdf(P):
+        d = ell(P, (0, .012, 1.668), (.0765, .095, .089))                      # cranium
+        d = smin(d, ell(P, (0, -.018, 1.603), (.0535, .068, .078)), .030)       # face mass
+        d = smin(d, ell(P, (0, -.058, 1.586), (.0320, .030, .028)), .020)       # muzzle
+        d = smin(d, sph(P, (0, -.067, 1.546), .0165), .020)                     # chin
+        d = smin(d, ell(P, (0, -.071, 1.671), (.0500, .014, .0100)), .020)      # brow ridge
+        for s in (1, -1):
+            d = smin(d, sph(P, (s * .037, .004, 1.588), .0210), .030)           # jaw corner
+            d = smin(d, sph(P, (s * .046, -.047, 1.621), .0185), .030)          # cheekbone
+            d = carve(d, sph(P, (s * EX, EY - .017, EZ - .001), .0150), .009)   # orbit
+            d = smin(d, sph(P, (s * EX, EY, EZ), HEAD["eye_r"] + .0016), .005)  # eyelids
+        d = smin(d, cap(P, (0, -.081, 1.652), (0, -.101, 1.614), .0070, .0085), .012)  # nose bridge
+        d = smin(d, sph(P, (0, -.105, 1.6075), .0100), .008)                    # nose tip
+        for s in (1, -1):
+            d = smin(d, sph(P, (s * .0125, -.094, 1.6045), .0075), .007)        # nostril wing
+            d = carve(d, sph(P, (s * .0070, -.1005, 1.5975), .0038), .003)      # nostril
+            d = carve(d, eye_open(P, s), .0025)                                 # eye opening
+        d = smin(d, lips(P), .005)
+        d = carve(d, ell(P, (0, -.094, 1.5797), (.0255, .014, .0016)), .003)    # mouth line
+        d = carve(d, sph(P, (0, -.094, 1.5935), .0040), .006)                   # philtrum
+        return d
+
+    # project a pole-aligned grid (denser on the face) onto the volume
+    NL, NV = 84, 60
+    C = np.array((0, -.004, 1.625))
+    dirs = []
+    for j in range(1, NV):
+        v = j / NV
+        th = math.pi * v + .2 * math.sin(2 * math.pi * v)
+        for i in range(NL):
+            u = i / NL
+            ph = 2 * math.pi * u - .6 * math.sin(2 * math.pi * u)
+            dirs.append((math.sin(th) * math.sin(ph), -math.sin(th) * math.cos(ph), math.cos(th)))
+    dirs = np.array([(0, 0, 1)] + dirs + [(0, 0, -1)])
+    lo, hi = np.zeros(len(dirs)), np.full(len(dirs), .17)
+    for _ in range(34):
+        mid = (lo + hi) / 2
+        inside = sdf(C + dirs * mid[:, None]) < 0
+        lo, hi = np.where(inside, mid, lo), np.where(inside, hi, mid)
+    pts = C + dirs * ((lo + hi) / 2)[:, None]
     bm = bmesh.new()
-    tube(bm, [(0, y, CHIN + z) for z, _, _, y in prof], [(rx, ry) for _, rx, ry, _ in prof], nseg=14)
-    head = part("Body", "head", bm, "Skin", rigid="Head", subdiv=2)
+    vs = [bm.verts.new(p) for p in pts]
+
+    def vid(j, i):
+        return vs[1 + (j - 1) * NL + i % NL]
+
+    for i in range(NL):
+        bm.faces.new((vs[0], vid(1, i), vid(1, i + 1)))
+        bm.faces.new((vs[-1], vid(NV - 1, i + 1), vid(NV - 1, i)))
+        for j in range(1, NV - 1):
+            bm.faces.new((vid(j, i), vid(j + 1, i), vid(j + 1, i + 1), vid(j, i + 1)))
+
+    # ---- paint: lips, lid line, blush, soft shadow in the orbit ----
+    skin, lipc, rim, blush = (np.array(hex_rgb(h)) for h in (PAL["Skin"], "#B86F60", "#5A3328", "#D98A6C"))
+
+    def paint(co):
+        P = np.array([co])
+        c = skin.copy()
+        x, y, z = co
+        if y < 0:
+            for s in (1, -1):
+                b = math.exp(-(((x - s * .046) / .020) ** 2 + ((z - 1.612) / .016) ** 2)) * .35
+                c = c * (1 - b) + blush * b
+                o = float(np.clip(1 - sph(P, (s * EX, EY - .016, EZ), .0185)[0] / .006, 0, 1)) * .22
+                c = c * (1 - o) + rim * o
+                e = float(np.clip(1 - eye_open(P, s)[0] / .0014, 0, 1))
+                c = c * (1 - e) + rim * e
+            m = float(np.clip(1 - lips(P)[0] / .0016, 0, 1))
+            c = c * (1 - m * .85) + lipc * m * .85
+            if abs(z - 1.5797) < .0013 and abs(x) < .022:
+                c = c * .5 + rim * .5
+        return c
+
+    head = part("Body", "head", bm, "SkinFace", rigid="Head", subdiv=0, vcol=paint)
     bvh = bvh_of(head)
 
     def surf(x, z):
@@ -387,17 +498,8 @@ def build_head():
         return loc, nrm
 
     bm = bmesh.new()
-    tube(bm, [(0, 0.005, 1.43), (0, 0.005, 1.50), (0, 0.0, 1.58)], [.047, .044, .044], nseg=10)
+    tube(bm, [(0, 0.006, 1.43), (0, 0.006, 1.50), (0, 0.002, 1.585)], [.048, .044, .043], nseg=12)
     part("Body", "neck", bm, "Skin", bones=["Chest", "Neck", "Head"], power=4)
-
-    def decal(x, z, w, h, depth, out, mat, name):
-        loc, n = surf(x, z)
-        right = UP.cross(n).normalized()
-        up = n.cross(right)
-        fr = Matrix((right, n, up)).transposed()
-        bm = bmesh.new()
-        ellipsoid(bm, loc + n * out, (w, depth, h), nseg=12, nring=6, frame=fr)
-        part("Body", name, bm, mat, rigid="Head", subdiv=0)
 
     def line(points, r, mat, name, out=0.001):
         pts = []
@@ -406,77 +508,111 @@ def build_head():
             pts.append(loc + n * out)
         bm = bmesh.new()
         tube(bm, pts, r, nseg=6, ref=(0, 0, 1))
-        part("Body", name, bm, mat, rigid="Head", subdiv=0)
+        part("Body", name, bm, mat, rigid="Head", subdiv=1)
 
+    R = HEAD["eye_r"]
     for s in (1, -1):
-        x = s * 0.037
-        decal(x, EYE_Z, .021, .0165, .005, -.0015, "EyeWhite", "eye_white")
-        decal(x - s * .002, EYE_Z - .001, .0115, .0135, .004, .0018, "Iris", "eye_iris")
-        decal(x - s * .002, EYE_Z - .001, .0055, .0075, .003, .0042, "Pupil", "eye_pupil")
-        decal(x - s * .006, EYE_Z + .006, .0028, .0034, .002, .0052, "EyeWhite", "eye_glint")
-        line([(x - s * .023, EYE_Z + .009), (x - s * .008, EYE_Z + .0175), (x + s * .010, EYE_Z + .017),
-              (x + s * .025, EYE_Z + .007)], [(.002, .003), (.003, .004), (.003, .004), (.002, .002)],
-             "Pupil", "eye_lash", out=.003)
-        line([(x - s * .024, EYE_Z + .030), (x - s * .004, EYE_Z + .037), (x + s * .024, EYE_Z + .036)],
-             [(.003, .005), (.003, .005), (.002, .002)], "HairDark", "brow", out=.002)
-        # elf ear
+        ec = V((s * EX, EY, EZ))
+        gaze = V((-s * .02, -1, -.01)).normalized()
+        right = UP.cross(gaze).normalized()
+        fr = Matrix((right, gaze, gaze.cross(right))).transposed()
+        for nm, mat, rad, depth, out, off in (("eye_ball", "EyeWhite", R, R, 0, (0, 0)),
+                                              ("eye_iris", "Iris", .0086, .0030, R - .0020, (0, 0)),
+                                              ("eye_pupil", "Pupil", .0040, .0022, R - .0008, (0, 0)),
+                                              ("eye_glint", "EyeWhite", .0017, .0012, R + .0006, (-.0034, .0038))):
+            bm = bmesh.new()
+            ellipsoid(bm, ec + gaze * out + right * off[0] + UP * off[1], (rad, depth, rad), nseg=14, nring=8, frame=fr)
+            part("Body", nm, bm, mat, rigid="Head", subdiv=0)
+        # upper lash line follows the lid edge
+        arc = [(s * EX + .0188 * math.cos(a) * s, EZ + .0082 * math.sin(a))
+               for a in (math.radians(g) for g in (4, 30, 60, 95, 130, 160, 178))]
+        line(arc, [(.0008, .0008), (.0012, .0016), (.0013, .002), (.0013, .0022), (.0013, .002), (.0012, .0016), (.0008, .0008)],
+             "Pupil", "eye_lash", out=.0008)
+        x = s * EX
+        line([(x - s * .020, EZ + .0165), (x - s * .010, EZ + .0205), (x + s * .004, EZ + .0220), (x + s * .023, EZ + .0185)],
+             [(.0018, .0036), (.0018, .0046), (.0016, .0040), (.0010, .0014)], "HairDark", "brow", out=.0006)
+        # elf ear with a rolled rim
         bm = bmesh.new()
-        tube(bm, [(s * .068, .012, 1.635), (s * .10, .02, 1.645), (s * .14, .04, 1.668), (s * .178, .062, 1.695)],
-             [(.03, .012), (.026, .010), (.016, .006), (.003, .002)], nseg=8, ref=(0, 0, 1))
+        tube(bm, [(s * .066, .014, 1.632), (s * .096, .024, 1.642), (s * .134, .044, 1.664), (s * .172, .066, 1.692)],
+             [(.027, .011), (.024, .0085), (.015, .0055), (.003, .002)], nseg=8, ref=(0, 0, 1))
         part("Body", "ear", bm, "Skin", rigid="Head")
         bm = bmesh.new()
-        box(bm, (s * .092, .016, 1.592), (.007, .014, .032))
-        tube(bm, [(s * .092, .016, 1.608), (s * .092, .016, 1.622)], [.003, .003], nseg=5)
+        tube(bm, [(s * .074, .008, 1.628), (s * .100, .017, 1.640), (s * .128, .033, 1.657)],
+             [(.014, .004), (.012, .004), (.006, .002)], nseg=6, ref=(0, 0, 1))
+        part("Body", "ear_inner", bm, "SkinDark", rigid="Head")
+        bm = bmesh.new()
+        box(bm, (s * .086, .016, 1.586), (.007, .014, .032))
+        tube(bm, [(s * .086, .016, 1.602), (s * .086, .016, 1.614)], [.003, .003], nseg=5)
         part("Body", "earring", bm, "Gold", rigid="Head", subdiv=0)
-    # nose + mouth
-    loc, n = surf(0, EYE_Z - .034)
-    bm = bmesh.new()
-    tube(bm, [loc + V((0, .006, .026)), loc + V((0, -.006, .004)), loc + V((0, .002, -.006))],
-         [(.006, .004), (.008, .006), (.004, .002)], nseg=6)
-    part("Body", "nose", bm, "Skin", rigid="Head")
-    line([(-.017, CHIN + .040), (0, CHIN + .0385), (.017, CHIN + .040)], [.0012, .0022, .0012], "SkinDark", "mouth", out=.0005)
-    line([(-.058, EYE_Z - .012), (-.048, EYE_Z - .030)], [.0012, .0012], "SkinDark", "scar", out=.0006)
+    line([(-.050, EZ - .016), (-.042, EZ - .034)], [.0009, .0009], "SkinDark", "scar", out=.0004)
 
 
 # --------------------------------------------------------------------------
 # HAIR
 # --------------------------------------------------------------------------
 def build_hair():
-    C, R = V((0, .014, 1.682)), V((.092, .106, .100))
+    """Anime-style hair: tapered, flattened clumps that radiate from a crown whorl,
+    hug the scalp and flick out at the tips (the curve + bevel + taper technique)."""
+    C, R = V((0, .014, 1.680)), V((.089, .103, .097))
     bm = bmesh.new()
     ellipsoid(bm, C, R, nseg=14, nring=9)
     part("Hair", "hair_cap", bm, "Hair", rigid="Head", subdiv=1)
 
-    def spike(pts, radii, ref):
-        bm = bmesh.new()
-        tube(bm, pts, radii, nseg=6, ref=ref)
-        part("Hair", "hair_tuft", bm, "Hair", rigid="Head", subdiv=1)
+    pole = V((0, .42, 1)).normalized()          # crown sits toward the back of the top
+    front = (FWD - pole * FWD.dot(pole)).normalized()
+    side = front.cross(pole)                     # +X side
 
-    n = 0
-    while n < 46:
-        az, el = random.uniform(0, 2 * math.pi), math.radians(random.uniform(-25, 85))
-        dv = V((math.sin(az) * math.cos(el), -math.cos(az) * math.cos(el), math.sin(el)))
-        if dv.y < -0.15 and el < math.radians(48):
-            continue  # keep the face clear
-        n += 1
-        root = C + V((R.x * dv.x, R.y * dv.y, R.z * dv.z)) * 0.8
-        flow = (dv * 0.75 + BACK * 0.45 + DOWN * 0.25
-                + V([random.uniform(-.25, .25) for _ in range(3)])).normalized()
-        ln = random.uniform(.075, .125)
-        side = flow.cross(UP)
-        side = side.normalized() if side.length > 1e-3 else V((1, 0, 0))
-        w = random.uniform(.024, .034)
-        spike([root, root + flow * ln * .4, root + flow * ln * .75 + DOWN * .008, root + flow * ln + DOWN * .024],
-              [(w, w * .6), (w * .85, w * .5), (w * .5, w * .3), (.003, .002)], side)
-    # fringe over the forehead
-    for x0 in (-.066, -.042, -.016, .012, .038, .064):
-        j = random.uniform(-.008, .012)
-        spike([(x0 * .9, -.050, 1.762), (x0 * 1.05, -.094, 1.735), (x0 * 1.12 + .006, -.110, 1.700 + j),
-               (x0 * 1.15 + .012, -.112, 1.668 + j)],
-              [(.022, .013), (.020, .010), (.013, .006), (.003, .002)], (1, 0, 0))
+    def scalp(th, al, lift):
+        d = pole * math.cos(th) + (front * math.cos(al) + side * math.sin(al)) * math.sin(th)
+        return C + V((R.x * d.x, R.y * d.y, R.z * d.z)) * (1 + lift), d
+
+    ZEND = [(0, 1.684), (38, 1.672), (62, 1.628), (100, 1.585), (140, 1.565), (180, 1.548)]
+
+    def clump(al, width, lift, zshift=0.0, flick=.018, swirl=.0, name="hair_clump"):
+        a_deg = abs(math.degrees((al + math.pi) % (2 * math.pi) - math.pi))
+        zend = interp(ZEND, a_deg) + zshift
+        th_end = math.radians(20)
+        while th_end < math.radians(150) and scalp(th_end, al, lift)[0].z > zend:
+            th_end += math.radians(2)
+        n = 9
+        pts, radii, refs = [], [], []
+        for i in range(n):
+            t = i / (n - 1)
+            th = math.radians(5) + (th_end - math.radians(5)) * t
+            a = al + swirl * t
+            p, nrm = scalp(th, a, lift + .02 * math.sin(math.pi * min(t * 1.6, 1)) * .5)
+            k = max(0.0, (t - .6) / .4) ** 2
+            p = p + nrm * flick * k + DOWN * .006 * k
+            w = width * min(1, .35 + t * 4) * (1 - max(0, (t - .5) / .5) ** 1.7) + .0008
+            pts.append(p)
+            radii.append((w, max(.0008, w * .42)))
+            refs.append(nrm)
+        refs = [(pts[min(i + 1, n - 1)] - pts[max(i - 1, 0)]).cross(refs[i]) for i in range(n)]
+        bm = bmesh.new()
+        tube(bm, pts, radii, nseg=6, ref=refs)
+        part("Hair", name, bm, "Hair", rigid="Head", subdiv=0)
+
+    # under layer: broad clumps all the way round
+    n1 = 15
+    for k in range(n1):
+        al = 2 * math.pi * (k + .5) / n1
+        clump(al + random.uniform(-.06, .06), random.uniform(.032, .038), .03,
+              zshift=random.uniform(-.012, .012), flick=random.uniform(.010, .022), swirl=random.uniform(-.1, .1))
+    # top layer: narrower, shorter, lifted, more flick -> spiky silhouette
+    n2 = 17
+    for k in range(n2):
+        al = 2 * math.pi * k / n2 + random.uniform(-.08, .08)
+        clump(al, random.uniform(.024, .030), .085, zshift=random.uniform(.015, .05),
+              flick=random.uniform(.022, .042), swirl=random.uniform(-.22, .22))
+    # fringe: a parting slightly left of centre, longer strands between and beside the eyes
+    for deg, w, zs, sw in ((-30, .022, -.022, -.10), (-16, .020, .004, -.16), (-4, .017, -.016, -.10),
+                           (9, .018, .010, .14), (22, .021, -.012, .12), (34, .020, -.030, .06)):
+        clump(math.radians(deg), w * 1.15, .11, zshift=zs, flick=.004, swirl=sw, name="hair_fringe")
     for s in (1, -1):  # side locks in front of the ears
-        spike([(s * .074, -.035, 1.735), (s * .090, -.052, 1.685), (s * .090, -.058, 1.635), (s * .082, -.056, 1.585)],
-              [(.016, .022), (.014, .020), (.010, .013), (.002, .003)], (1, 0, 0))
+        clump(math.radians(s * 58), .022, .10, zshift=-.045, flick=.004, swirl=-s * .10, name="hair_sidelock")
+    # unruly short clumps lifting off around the crown
+    for al, zs in ((.5, .075), (2.0, .07), (3.3, .08), (4.4, .07), (5.6, .075)):
+        clump(al, .022, .11, zshift=zs, flick=.05, swirl=.3, name="hair_tuft")
     # ponytail + tie
     bm = bmesh.new()
     tube(bm, [(0, .095, 1.625), (0, .125, 1.60), (0, .142, 1.55), (0, .152, 1.49), (0, .15, 1.44)],
@@ -703,7 +839,7 @@ def build_cape():
     loop = []
     for k in range(n + 1):
         a = 2 * math.pi * k / n
-        loop.append(V((.098 * math.sin(a), .012 - .108 * math.cos(a), 1.512 - .034 * math.cos(a))))
+        loop.append(V((.098 * math.sin(a), .012 - .108 * math.cos(a), 1.497 - .034 * math.cos(a))))
     bm2 = bmesh.new()
     for bmx, sc, dz in ((bm, 1.0, 0.0), (bm2, 1.16, -.038)):
         pts = [V((p.x * sc, p.y * sc, p.z + dz)) for p in loop[:-1]]
@@ -998,12 +1134,18 @@ def render_all():
         scene.render.filepath = os.path.join(RENDERS, fn)
         bpy.ops.render.render(write_still=True)
 
+    for fn, pos in (("face_front.png", (0, -6, 1.635)), ("face_3q.png", (-3.6, -5, 1.70)), ("face_side.png", (-6, -.3, 1.635))):
+        shot(fn, pos, target=(0, -.02, 1.635), scale=.36, res=(800, 800))
+    if "--face-only" in sys.argv:
+        shot("head_back.png", (4, 5, 2.6), target=(0, .01, 1.66), scale=.42, res=(800, 800))
+        shot("head_top.png", (-2, -3, 5), target=(0, .01, 1.66), scale=.42, res=(800, 800))
+        shot("turn_3q.png", (-5, -6.5, 1.6))
+        sys.exit(0)
     shot("turn_front.png", (0, -8, .93))
     shot("turn_3q.png", (-5, -6.5, 1.6))
     shot("turn_side.png", (8, 0, .93))
     shot("turn_back.png", (0, 8, .93))
     shot("turn_back3q.png", (5, 6.5, 1.6))
-    shot("face.png", (-1.5, -6, 1.75), target=(0, 0, 1.6), scale=.62, res=(900, 900))
     preview("Idle", 0)
     shot("pose_idle.png", (-4, -7, 1.3))
     preview("Walk", 0)
